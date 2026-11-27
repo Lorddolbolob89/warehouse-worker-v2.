@@ -547,6 +547,20 @@ class TimeAndConfigTests(unittest.TestCase):
             self.assertEqual(cfg.webhook_url, env["RENDER_EXTERNAL_URL"])
 
     @patch("telegram_bot_final.STAGING_SPREADSHEET_HASH", sha256(STAGING_SPREADSHEET_ID.encode()).hexdigest())
+    def test_staging_extra_allowlist_preserves_existing_users_and_admins(self):
+        env = {
+            "BOT_TOKEN": "12345:mock", "GOOGLE_SPREADSHEET_ID": STAGING_SPREADSHEET_ID,
+            "ALLOWED_TELEGRAM_IDS": "100,101", "STAGING_EXTRA_ALLOWED_TELEGRAM_IDS": "101,102",
+            "ADMIN_IDS": "100", "LEGACY_EMPLOYEES_JSON": '["Тестовый сотрудник"]',
+            "GOOGLE_APPLICATION_CREDENTIALS": "/etc/secrets/test.json",
+            "TELEGRAM_WEBHOOK_SECRET": SECRET,
+        }
+        with patch("telegram_bot_final.Credentials.from_service_account_file"):
+            config = Config.from_env(env, staging=True)
+            self.assertEqual(config.allowed_ids, (100, 101, 102))
+            self.assertEqual(config.admin_ids, (100,))
+
+    @patch("telegram_bot_final.STAGING_SPREADSHEET_HASH", sha256(STAGING_SPREADSHEET_ID.encode()).hexdigest())
     def test_staging_oauth_takes_priority_over_service_account_file(self):
         env = {
             "BOT_TOKEN": "12345:mock", "GOOGLE_SPREADSHEET_ID": STAGING_SPREADSHEET_ID,

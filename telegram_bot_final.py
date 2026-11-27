@@ -102,6 +102,8 @@ class Config:
         if staging and sha256(spreadsheet_id.encode()).hexdigest() != STAGING_SPREADSHEET_HASH:
             raise ConfigError("Staging requires the Warehouse_Worker_Test spreadsheet ID")
         allowed_ids = ids("ALLOWED_TELEGRAM_IDS")
+        if staging:
+            allowed_ids = tuple(dict.fromkeys((*allowed_ids, *ids("STAGING_EXTRA_ALLOWED_TELEGRAM_IDS"))))
         admin_ids = ids("ADMIN_IDS")
         if staging and (not allowed_ids or not set(admin_ids).issubset(allowed_ids)):
             raise ConfigError("Set ALLOWED_TELEGRAM_IDS; staging ADMIN_IDS must be on that list")
