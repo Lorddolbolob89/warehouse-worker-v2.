@@ -229,20 +229,25 @@ class DirectoryStore:
 
         self._transact("bootstrap", "", "bootstrap_admins", "-", change)
 
-    def _transact(self, event, actor, action, entity, change):
+    def _transact(self, event, actor, action, entity, change, *, with_api=False, audit_only=False,
+                  repair_event=None, confirmed_after_error=None):
         try:
             with self.make_service() as service:
                 api = service.spreadsheets()
                 for _ in range(4):
                     state = self._snapshot(api)
-                    if event in state.events:
+                    if event in state.events and not with_api:
                         return None
-                    requests, outcome = change(state)
-                    if not requests:
+                    requests, outcome = change(state, api) if with_api else change(state)
+                    if not requests and (not audit_only or outcome is None):
                         return outcome
+                    receipt = repair_event if event in state.events and repair_event else event
+                    if receipt in state.events:
+                        raise StorageError("Committed event needs reconciliation")
                     item, old, new = outcome if outcome is not None else (None, {}, {"role": "admin"})
-                    entity_id = getattr(item, "employee_id", None) or getattr(item, "task_id", None) or entity
-                    audit = (event, timestamp(), actor, action, entity_id,
+                    entity_id = (getattr(item, "session_id", None) or getattr(item, "record_id", None)
+                                 or getattr(item, "employee_id", None) or getattr(item, "task_id", None) or entity)
+                    audit = (receipt, timestamp(), actor, action, entity_id,
                              json.dumps(old, ensure_ascii=False), json.dumps(new, ensure_ascii=False))
                     # An existing ID rejects the entire batch, including a request
                     # based on an older version than the immediately prior write.
@@ -256,8 +261,9 @@ class DirectoryStore:
                         return outcome[0] if outcome is not None else None
                     except TRANSPORT_ERRORS:
                         refreshed = self._snapshot(api)
-                        if event in refreshed.events:
-                            return outcome[0] if outcome is not None else None
+                        if receipt in refreshed.events:
+                            item = outcome[0] if outcome is not None else None
+                            return confirmed_after_error(api, refreshed, item) if confirmed_after_error else item
                         if refreshed.revision == state.revision:
                             raise
                 raise DirectoryError("Справочник одновременно обновился. Открой меню и повтори действие.")

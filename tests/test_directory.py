@@ -25,6 +25,7 @@ class DirectorySheets:
         self.sheets = {"Лист1": 0}
         self.data = {0: []}
         self.ranges = {}
+        self.notes = {}
         self.lock = Lock()
         self.race = None
         self.fail_after = False
@@ -38,6 +39,12 @@ class DirectorySheets:
             with self.lock:
                 if self.unavailable:
                     raise TimeoutError()
+                if kwargs.get("ranges"):
+                    return {"sheets": [{"data": [{"rowData": [
+                        {"values": [{"formattedValue": value, "note": self.notes.get((0, index, col), "")}
+                                    for col, value in enumerate(row)]}
+                        for index, row in enumerate(self.data[0][1:], 1)
+                    ]}]}]}
                 return {
                     "sheets": [{"properties": {"title": name, "sheetId": sheet}} for name, sheet in self.sheets.items()],
                     "namedRanges": [dict(x) for x in self.ranges.values()],
@@ -66,7 +73,7 @@ class DirectorySheets:
             if barrier:
                 barrier.wait(timeout=5)
             with self.lock:
-                sheets, data, ranges = deepcopy((self.sheets, self.data, self.ranges))
+                sheets, data, ranges, notes = deepcopy((self.sheets, self.data, self.ranges, self.notes))
                 for request in body["requests"]:
                     action, update = next(iter(request.items()))
                     if action == "addSheet":
@@ -82,13 +89,17 @@ class DirectorySheets:
                         rows = [[cell["userEnteredValue"]["stringValue"] for cell in row["values"]]
                                 for row in update["rows"]]
                         if action == "appendCells":
+                            for index, row in enumerate(update["rows"], len(data[update["sheetId"]])):
+                                for col, cell in enumerate(row["values"]):
+                                    if "note" in cell:
+                                        notes[update["sheetId"], index, col] = cell["note"]
                             data[update["sheetId"]].extend(rows)
                         elif action == "updateCells":
                             start = update["start"]
                             data[start["sheetId"]][start["rowIndex"]] = rows[0]
                         else:
                             raise AssertionError(action)
-                self.sheets, self.data, self.ranges = sheets, data, ranges
+                self.sheets, self.data, self.ranges, self.notes = sheets, data, ranges, notes
                 if self.fail_after:
                     self.fail_after = False
                     raise TimeoutError()

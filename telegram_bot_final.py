@@ -2,7 +2,7 @@ import argparse
 import asyncio
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from hmac import compare_digest
 import json
@@ -26,10 +26,12 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Conv
 
 from directory_store import DirectoryError, DirectoryStore
 from sheets_store import Draft, SheetsStore, StorageError, service_factory
+from time_store import Manual, TimeStore, alert_kinds, instant, local_interval
 from work_hours import KYIV, LUNCH, day_bounds, format_duration, parse_duration, parse_manual_duration, registration_utc, report_bounds, totals
 
 LOG = logging.getLogger(__name__)
 EMPLOYEE, TASK, TIME = range(3)
+WORK_DATE, INTERVAL, COMMENT, CONFIRM = range(3, 7)
 CANCEL = "Отмена"
 TASKS = (
     "Уборка", "Загрузка/Выгрузка машины", "Загрузка машины", "Выгрузка машины",
@@ -64,6 +66,9 @@ class Config:
     tab_name: str = "Sheet1"
     allowed_ids: tuple = ()
     staging: bool = False
+    long_session_minutes: int = 480
+    shift_end: time | None = time(17)
+    timer_notifications: bool = True
 
     @classmethod
     def from_env(cls, env=None, *, staging=False, transport="webhook"):
@@ -153,12 +158,18 @@ class Config:
         reminder_ids = ids("REMINDER_CHAT_IDS")
         if reminders and not reminder_ids:
             raise ConfigError("Set REMINDER_CHAT_IDS to enable reminders")
+        shift_end = ((get("SHIFT_END_LOCAL") if staging else None) or "17:00").strip()
+        if shift_end != "off" and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", shift_end):
+            raise ConfigError("Set SHIFT_END_LOCAL to HH:MM or off")
         return cls(
             token, secret, webhook_url, register, integer("PORT", "10000", 1, 65535),
             spreadsheet_id, integer("GOOGLE_SHEET_TAB_ID", "0", 0, 2_147_483_647),
             tuple(dict.fromkeys(employees)), admin_ids, integer("SHIFT_MINUTES", "480", 1, 1440),
             reminders, reminder_ids, credentials,
             mode, (get("GOOGLE_SHEET_TAB_NAME") or ("Лист1" if staging else "Sheet1")).strip(), allowed_ids, staging,
+            integer("LONG_SESSION_MINUTES", "480", 0, 10080) if staging else 480,
+            None if shift_end == "off" else time.fromisoformat(shift_end),
+            bool(integer("ENABLE_TIMER_NOTIFICATIONS", "1", 0, 1)) if staging else True,
         )
 
 
@@ -363,6 +374,9 @@ def inline_grid(rows):
 
 
 class DirectoryHandlers(Handlers):
+    menu_rows = [WORK_MENU[:1], WORK_MENU[1:2], WORK_MENU[2:4], WORK_MENU[4:]]
+    extra_admin_rows = ()
+
     def __init__(self, directory, store, config, clock, picker_url):
         super().__init__(store, (), (), clock, picker_url)
         self.directory = directory
@@ -395,8 +409,7 @@ class DirectoryHandlers(Handlers):
                 return await super().start(update, context)
             self.clear_draft(context)
             await reply(update.message, f"{account.full_name}, выбери действие.",
-                        reply_markup=ReplyKeyboardMarkup([WORK_MENU[:1], WORK_MENU[1:2], WORK_MENU[2:4], WORK_MENU[4:]],
-                                                         resize_keyboard=True))
+                        reply_markup=ReplyKeyboardMarkup(self.menu_rows, resize_keyboard=True))
         elif account:
             self.clear_draft(context)
             text = ("Заявка ожидает подтверждения администратора." if account.status == "pending"
@@ -490,6 +503,7 @@ class DirectoryHandlers(Handlers):
                 [("Заявки", "a.pending.0"), ("Активные сотрудники", "a.active.0")],
                 [("Все сотрудники", "a.all.0"), ("Добавить сотрудника", "a.employee_add.0")],
                 [("Работы сегодня", "a.today.0"), ("Рабочие процессы", "a.tasks.0")],
+                *self.extra_admin_rows,
             ]))
         elif snapshot:
             await reply(update.message, "Меню доступно только активному администратору.")
@@ -581,7 +595,7 @@ class DirectoryHandlers(Handlers):
             elif action == "employee_work":
                 employee = snapshot.employees.get(ident)
                 if employee:
-                    await self.show_report(message, "Месяц регистрации", "month", ident=ident,
+                    await self.show_report(message, "Работы за месяц", "month", ident=ident,
                                            title=employee[1].full_name, detail=True)
             elif action in {"approve", "reject", "employee_disable", "task_disable", "task_enable"}:
                 await self.apply_admin(update, context, message, action, ident, version)
@@ -703,13 +717,16 @@ class DirectoryHandlers(Handlers):
             if ident is not None and record.employee_id != ident:
                 continue
             try:
-                instant = registration_utc(stamp)
+                registered = (instant(record.started_at) if record.started_at else
+                              day_bounds(date.fromisoformat(record.work_date))[0] if record.work_date else
+                              registration_utc(stamp))
             except ValueError:
                 continue
-            seconds = parse_duration(duration)
-            if seconds and start <= instant < end:
+            seconds = record.duration_seconds if record.duration_seconds is not None else parse_duration(duration)
+            if seconds and start <= registered < end:
                 summaries[record.productive, task] += seconds
-                entries.append((instant, name, task, stamp, duration))
+                label_stamp = record.work_date if record.source == "MANUAL" and not record.started_at else stamp
+                entries.append((registered, name, task, label_stamp, duration))
         header = label + (f" · {title}" if title else "")
         if not entries:
             await reply(message, header + "\nЗаписей нет.")
@@ -732,11 +749,341 @@ class DirectoryHandlers(Handlers):
         await reply(message, chunk)
 
 
-def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_url=None, directory=None):
+TIMER_LABELS = ("Начать работу", "Завершить работу", "Текущая работа")
+MANUAL_LABEL = "Внести время вручную"
+SKIP = "Пропустить"
+
+
+class TimerHandlers(DirectoryHandlers):
+    menu_rows = [TIMER_LABELS[:2], (TIMER_LABELS[2], MANUAL_LABEL), *DirectoryHandlers.menu_rows[1:]]
+    extra_admin_rows = ([("Активные работы", "a.sessions.0")],)
+
+    def __init__(self, directory, time_store, config, clock, picker_url):
+        super().__init__(directory, time_store, config, clock, picker_url)
+        self.config = config
+
+    @staticmethod
+    def clear_draft(context):
+        Handlers.clear_draft(context)
+        for key in ("timer_start", "manual_form", "manual_id", "manual_employee", "timer_admin_form"):
+            context.user_data.pop(key, None)
+
+    async def start(self, update, context):
+        if context.user_data.get("manual_id"):
+            await reply(update.message, "Повтори «Сохранить» или введи /cancel, чтобы выйти из формы.",
+                        reply_markup=keyboard(["Сохранить"]))
+            return CONFIRM
+        return await super().start(update, context)
+
+    async def start_work(self, update, context):
+        if context.user_data.get("manual_id"):
+            return await self.start(update, context)
+        return await super().start_work(update, context)
+
+    def session_text(self, session):
+        if session.status == "SYNC_PENDING":
+            return f"{session.task_name}\nЗапись уже в журнале. Нажми «Завершить» для восстановления синхронизации."
+        started = instant(session.started_at)
+        elapsed = max(0, int((self.clock().astimezone(UTC) - started).total_seconds()))
+        return (f"{session.task_name}\nНачало: {started.astimezone(KYIV):%d.%m.%Y %H:%M:%S} (Киев)"
+                f"\nДлительность: {format_duration(elapsed)}")
+
+    async def timer_menu(self, update, context):
+        if context.user_data.get("manual_id"):
+            return await self.start(update, context)
+        self.clear_draft(context)
+        message = update.message
+        actor = update.effective_user.id
+        choice = message.text
+        try:
+            active = await asyncio.to_thread(self.store.sessions, actor)
+            if active:
+                s = active[0]
+                text = self.session_text(s)
+                if choice == TIMER_LABELS[0]:
+                    text = "У тебя уже есть активная работа.\n" + text
+                await reply(message, text, reply_markup=inline_grid([
+                    [("Завершить", "w.finish." + s.session_id), ("Обновить", "w.current")],
+                ]))
+            elif choice == TIMER_LABELS[0]:
+                snapshot = await asyncio.to_thread(self.directory.snapshot)
+                employee = self.store.account(snapshot, actor)
+                context.user_data["timer_start"] = (employee.employee_id, "", "")
+                await self.timer_tasks(message, snapshot, 0)
+            else:
+                await reply(message, "Активной работы нет.")
+        except DirectoryError as error:
+            await reply(message, str(error))
+        except StorageError:
+            await self.unavailable(message)
+        return ConversationHandler.END
+
+    async def timer_tasks(self, message, snapshot, page):
+        tasks = sorted((t for _, t in snapshot.tasks.values() if t.active == "true"),
+                       key=lambda t: (int(t.sort_order), t.task_name.casefold()))
+        await self.page(message, "Выбери процесс для запуска таймера.",
+                        [(t.task_name, "w.task." + t.task_id) for t in tasks], "timer_tasks", page)
+
+    async def save_duration(self, update, context, seconds):
+        context.user_data["manual_form"] = {"seconds": seconds}
+        await reply(update.message, "Когда выполнялась работа? Выбери день или введи дату ГГГГ-ММ-ДД.",
+                    reply_markup=keyboard(["Сегодня", "Вчера"]))
+        return WORK_DATE
+
+    async def work_date(self, update, context):
+        raw = update.message.text.strip()
+        if raw == CANCEL:
+            return await self.cancel(update, context)
+        today = self.clock().astimezone(KYIV).date()
+        try:
+            selected = (today if raw == "Сегодня" else today - timedelta(days=1) if raw == "Вчера"
+                        else date.fromisoformat(raw))
+            if raw not in {"Сегодня", "Вчера"} and raw != selected.isoformat():
+                raise ValueError
+            if selected > today:
+                raise ValueError
+        except ValueError:
+            await reply(update.message, "Укажи сегодняшнюю или прошлую дату в формате ГГГГ-ММ-ДД.")
+            return WORK_DATE
+        context.user_data["manual_form"]["work_date"] = selected
+        await reply(update.message, "Если знаешь начало и окончание, введи их как 09:15-10:30.",
+                    reply_markup=keyboard([SKIP]))
+        return INTERVAL
+
+    async def interval(self, update, context):
+        value = update.message.text.strip()
+        if value == CANCEL:
+            return await self.cancel(update, context)
+        form = context.user_data["manual_form"]
+        if value != SKIP:
+            try:
+                start, end = local_interval(form["work_date"], value)
+                if (end > self.clock() or (end - start).total_seconds() != form["seconds"]):
+                    raise ValueError
+            except ValueError:
+                await reply(update.message, "Интервал должен уже завершиться и совпадать с длительностью. "
+                            "Проверь часы или нажми «Пропустить». Неоднозначное время при переводе часов можно пропустить.")
+                return INTERVAL
+            form.update(start=start, end=end)
+        await reply(update.message, "Добавь комментарий к работе или пропусти.", reply_markup=keyboard([SKIP]))
+        return COMMENT
+
+    async def comment(self, update, context):
+        value = update.message.text.strip()
+        if value == CANCEL:
+            return await self.cancel(update, context)
+        if not value or len(value) > 320:
+            await reply(update.message, "Комментарий должен содержать от 1 до 320 символов.")
+            return COMMENT
+        snapshot = await self.snapshot(update.message)
+        if snapshot is None:
+            return COMMENT
+        employee = snapshot.account(update.effective_user.id)
+        task = snapshot.tasks.get(context.user_data.get("task_id"))
+        if not employee or employee.status != "active" or not task or task[1].active != "true":
+            return await self.access_ended(update, context)
+        form = context.user_data["manual_form"]
+        form["comment"] = "" if value == SKIP else value
+        context.user_data["manual_employee"] = employee.employee_id
+        details = ""
+        if form.get("start"):
+            start, end = (form[key].astimezone(KYIV) for key in ("start", "end"))
+            details += f"\nИнтервал: {start:%H:%M}–{end:%d.%m %H:%M}"
+        if form["comment"]:
+            details += "\nКомментарий: " + form["comment"]
+        await reply(update.message, f"{task[1].task_name}\nДата: {form['work_date']}"
+                    f"\nДлительность: {format_duration(form['seconds'])}{details}\nСохранить запись?",
+                    reply_markup=keyboard(["Сохранить"]))
+        return CONFIRM
+
+    async def confirm_manual(self, update, context):
+        message = update.message
+        if message.text == CANCEL:
+            return await self.cancel(update, context)
+        if message.text != "Сохранить":
+            await reply(message, "Нажми «Сохранить» или «Отмена».")
+            return CONFIRM
+        confirmation = context.user_data.setdefault("manual_id", str(update.update_id))
+        try:
+            result, fresh = await asyncio.to_thread(
+                self.store.manual, update.effective_user.id, context.user_data["manual_employee"],
+                context.user_data["task_id"], confirmation, Manual(**context.user_data["manual_form"]), self.clock(),
+            )
+        except DirectoryError as error:
+            await reply(message, str(error))
+            return CONFIRM
+        except StorageError:
+            await reply(message, "Сохранение не подтверждено. Нажми «Сохранить» ещё раз.")
+            return CONFIRM
+        self.clear_draft(context)
+        await self.saved(message, context, result, fresh)
+        return ConversationHandler.END
+
+    async def cancel(self, update, context):
+        if context.user_data.get("manual_id"):
+            await reply(update.message, "Статус последней попытки можно проверить в отчёте за дату работы.")
+        return await super().cancel(update, context)
+
+    async def saved(self, message, context, row, fresh):
+        reasons = {"overlap": "Возможное пересечение с другой работой.", "shift": "Превышена норма смены."}
+        warnings = " ".join(reasons[key] for key in row.review_flags.split(",") if key in reasons)
+        suffix = f"\n{warnings} Запись отмечена для проверки." if warnings else ""
+        duration = format_duration(int(row.duration_seconds))
+        head = "Запись сохранена." if fresh else "Запись уже сохранена."
+        await reply(message, f"{head}\n{row.task_name} · {duration}{suffix}",
+                    reply_markup=ReplyKeyboardMarkup(self.menu_rows, resize_keyboard=True))
+        if not fresh or not getattr(self.config, "timer_notifications", True):
+            return
+        try:
+            state = await asyncio.to_thread(self.directory.snapshot)
+            targets = tuple(target for target in self.admin_ids(state) if target in self.allowed)
+            await notify(context.bot, targets, f"Записана работа: {row.employee_name}\n{row.task_name} · {duration}{suffix}")
+        except StorageError:
+            LOG.warning("Cannot load administrators for record notification")
+
+    async def dispatch_callback(self, update, context, message, parts):
+        actor = update.effective_user.id
+        if parts[0] == "a" and len(parts) == 3 and parts[1] == "timer_tasks" and parts[2].isdigit():
+            state = await asyncio.to_thread(self.directory.snapshot)
+            self.store.account(state, actor)
+            if context.user_data.get("timer_start"):
+                await self.timer_tasks(message, state, int(parts[2]))
+            return
+        if parts[0] != "w":
+            await super().dispatch_callback(update, context, message, parts)
+            return
+        if parts == ["w", "current"]:
+            active = await asyncio.to_thread(self.store.sessions, actor)
+            await reply(message, self.session_text(active[0]) if active else "Активной работы нет.")
+            return
+        if len(parts) != 3:
+            return
+        _, action, ident = parts
+        if action == "task":
+            pending = context.user_data.get("timer_start")
+            if not pending:
+                raise DirectoryError("Открой «Начать работу» и выбери процесс заново.")
+            state = await asyncio.to_thread(self.directory.snapshot)
+            owner = self.store.account(state, actor)
+            task = state.tasks.get(ident)
+            if pending[0] != owner.employee_id or not task or task[1].active != "true":
+                raise DirectoryError("Список изменился. Открой «Начать работу» заново.")
+            token = token_urlsafe(12)
+            context.user_data["timer_start"] = (owner.employee_id, ident, token)
+            await reply(message, "Начать работу «" + task[1].task_name + "»?",
+                        reply_markup=inline_grid([[("Подтвердить", "w.start." + token)]]))
+        elif action == "start":
+            pending = context.user_data.get("timer_start")
+            if not pending or pending[2] != ident:
+                raise DirectoryError("Подтверждение устарело. Проверь раздел «Текущая работа».")
+            session = await asyncio.to_thread(self.store.start, actor, pending[1], ident, self.clock(),
+                                              employee_id=pending[0])
+            context.user_data.pop("timer_start", None)
+            await reply(message, "Работа начата.\n" + self.session_text(session),
+                        reply_markup=inline_grid([[("Завершить", "w.finish." + session.session_id)]]))
+        elif action == "finish":
+            result, fresh = await asyncio.to_thread(self.store.finish, actor, ident, self.clock())
+            await self.saved(message, context, result, fresh)
+        elif action in {"session", "cancel", "force"}:
+            sessions = await asyncio.to_thread(self.store.sessions, actor, admin=True)
+            session = next((s for s in sessions if s.session_id == ident), None)
+            if not session:
+                raise DirectoryError("Работа уже закрыта. Обнови список.")
+            if action == "session":
+                await reply(message, session.employee_name + "\n" + self.session_text(session),
+                            reply_markup=inline_grid([
+                                [("Отменить работу", "w.cancel." + ident)],
+                                [("Указать окончание", "w.force." + ident)],
+                            ]))
+            else:
+                if context.user_data.get("task_id"):
+                    raise DirectoryError("Сначала заверши или отмени ручной ввод через /cancel.")
+                context.user_data.pop("admin_form", None)
+                context.user_data["timer_admin_form"] = (action, ident)
+                prompt = ("Укажи причину отмены." if action == "cancel" else
+                          "Введи фактическое окончание по Киеву в формате ГГГГ-ММ-ДД ЧЧ:ММ:СС.")
+                await reply(message, prompt + " Для выхода введи /cancel.")
+
+    async def admin(self, update, context):
+        if context.user_data.get("manual_id"):
+            return await self.start(update, context)
+        return await super().admin(update, context)
+
+    async def admin_section(self, update, context, message, snapshot, key, page):
+        if key not in {"sessions", "older", "found", "find"}:
+            return await super().admin_section(update, context, message, snapshot, key, page)
+        actor = update.effective_user.id
+        context.user_data.pop("admin_form", None)
+        context.user_data.pop("timer_admin_form", None)
+        if key == "find":
+            context.user_data["timer_admin_form"] = ("find", "")
+            await reply(message, "Введи имя сотрудника или его внутренний ID.")
+            return
+        sessions = await asyncio.to_thread(self.store.sessions, actor, admin=True)
+        today = self.clock().astimezone(KYIV).date()
+        query = context.user_data.get("session_query", "")
+        if key == "older":
+            sessions = [s for s in sessions if instant(s.started_at).astimezone(KYIV).date() < today]
+        elif key == "found":
+            sessions = [s for s in sessions if query in s.employee_name.casefold() or query == s.employee_id]
+        rows = []
+        for s in sessions:
+            started = instant(s.started_at)
+            elapsed = max(0, int((self.clock().astimezone(UTC) - started).total_seconds()))
+            when = started.astimezone(KYIV).strftime("%d.%m %H:%M")
+            label = f"{s.employee_name[:24]} · {s.task_name[:18]} · {when} · {format_duration(elapsed)}"
+            rows.append((label, "w.session." + s.session_id))
+        if key == "sessions":
+            rows.extend([("Поиск по сотруднику", "a.find.0"), ("Незавершённые за прошлые дни", "a.older.0")])
+        title = {"sessions": "Активные работы", "older": "Незавершённые работы прошлых дней",
+                 "found": "Активные работы по сотруднику"}[key]
+        if key == "sessions":
+            title += f" · {len(sessions)}"
+        await self.page(message, title, rows, key, page)
+
+    async def admin_input(self, update, context):
+        form = context.user_data.get("timer_admin_form")
+        if not form:
+            await super().admin_input(update, context)
+            return
+        action, ident = form
+        actor = update.effective_user.id
+        message = update.message
+        value = message.text.strip()
+        try:
+            if action == "find":
+                context.user_data["session_query"] = value.casefold()
+                await self.admin_section(update, context, message, None, "found", 0)
+            elif action == "cancel":
+                await asyncio.to_thread(self.store.cancel, actor, ident, value, self.clock())
+                await reply(message, "Работа отменена. Причина записана в журнал изменений.")
+            else:
+                actual = registration_utc(value)
+                row, fresh = await asyncio.to_thread(self.store.finish, actor, ident, self.clock(), actual=actual)
+                await self.saved(message, context, row, fresh)
+        except ValueError:
+            await reply(message, "Укажи существующее однозначное время в формате ГГГГ-ММ-ДД ЧЧ:ММ:СС.")
+            return
+        except DirectoryError as error:
+            await reply(message, str(error))
+            return
+        except StorageError:
+            await self.unavailable(message)
+            return
+        context.user_data.pop("timer_admin_form", None)
+
+
+def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_url=None, directory=None,
+              time_store=None):
     builder = Application.builder().concurrent_updates(False)
     application = (builder.bot(bot) if bot else builder.token(config.token)).build()
-    handlers = (DirectoryHandlers(directory, store, config, clock, picker_url) if directory
-                else Handlers(store, config.employees, config.admin_ids, clock, picker_url))
+    if time_store:
+        handlers = TimerHandlers(directory, time_store, config, clock, picker_url)
+        application.bot_data["time_handlers"] = handlers
+    elif directory:
+        handlers = DirectoryHandlers(directory, store, config, clock, picker_url)
+    else:
+        handlers = Handlers(store, config.employees, config.admin_ids, clock, picker_url)
     private = filters.ChatType.PRIVATE
     allowed_ids = getattr(config, "allowed_ids", ())
     if allowed_ids:
@@ -745,8 +1092,12 @@ def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_
     entry = [CommandHandler("start", handlers.start, filters=private)]
     fallbacks = [CommandHandler("cancel", handlers.cancel, filters=private)]
     if directory:
-        entry.append(MessageHandler(text & filters.Regex(r"^Внести работу$"), handlers.start_work))
+        manual_pattern = r"^(?:Внести работу|Внести время вручную)$" if time_store else r"^Внести работу$"
+        entry.append(MessageHandler(text & filters.Regex(manual_pattern), handlers.start_work))
         fallbacks.append(CommandHandler("admin", handlers.admin, filters=private))
+    if time_store:
+        timer_pattern = r"^(?:" + "|".join(map(re.escape, TIMER_LABELS)) + r")$"
+        entry.append(MessageHandler(text & filters.Regex(timer_pattern), handlers.timer_menu))
     application.add_handler(ConversationHandler(
         entry_points=entry,
         states={
@@ -756,6 +1107,10 @@ def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_
                 MessageHandler(private & filters.StatusUpdate.WEB_APP_DATA, handlers.picker_entered),
                 MessageHandler(text, handlers.time_entered),
             ],
+            **({state: [MessageHandler(text, callback)] for state, callback in (
+                (WORK_DATE, handlers.work_date), (INTERVAL, handlers.interval),
+                (COMMENT, handlers.comment), (CONFIRM, handlers.confirm_manual),
+            )} if time_store else {}),
         },
         fallbacks=fallbacks,
         allow_reentry=True,
@@ -766,7 +1121,8 @@ def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_
         application.bot_data["directory_enabled"] = True
         application.add_handler(CommandHandler("admin", handlers.admin, filters=private))
         application.add_handler(CommandHandler("cancel", handlers.cancel, filters=private))
-        application.add_handler(CallbackQueryHandler(handlers.callback, pattern=r"^(?:r|a|e|t|d)\."))
+        callback_pattern = r"^(?:r|a|e|t|d|w)\." if time_store else r"^(?:r|a|e|t|d)\."
+        application.add_handler(CallbackQueryHandler(handlers.callback, pattern=callback_pattern))
         menu_pattern = r"^(?:" + "|".join(map(re.escape, WORK_MENU[1:])) + r")$"
         application.add_handler(MessageHandler(text & filters.Regex(menu_pattern), handlers.employee_menu))
         application.add_handler(MessageHandler(text, handlers.admin_input))
@@ -863,6 +1219,44 @@ def verify_staging_bot(bot):
         raise ConfigError("Staging token must belong to WMS_SKLAD_TEST_bot")
 
 
+async def timer_alerts_once(bot, handlers):
+    config = handlers.config
+    now = handlers.clock()
+    state = await asyncio.to_thread(handlers.directory.snapshot)
+    targets = [target for target in handlers.admin_ids(state) if target in handlers.allowed]
+    if not targets:
+        return
+    for session in await asyncio.to_thread(handlers.store.sessions):
+        if session.status != "ACTIVE":
+            continue
+        for kind in alert_kinds(session, now, config.long_session_minutes, config.shift_end):
+            title = "Длительная работа" if kind == "long" else "Работа не завершена к концу смены"
+            for target in targets:
+                claim = await asyncio.to_thread(
+                    handlers.store.claim_alert, session.session_id, kind, target, now,
+                    config.long_session_minutes, config.shift_end,
+                )
+                if claim:
+                    await notify(bot, (target,), f"{title}\n{session.employee_name}\n{handlers.session_text(session)}")
+
+
+async def timer_alert_loop(bot, handlers):
+    while True:
+        try:
+            await timer_alerts_once(bot, handlers)
+        except (DirectoryError, StorageError):
+            LOG.warning("Timer alert check could not read or update Google Sheets")
+        await asyncio.sleep(60)
+
+
+def start_timer_alerts(application):
+    handlers = application.bot_data.get("time_handlers")
+    if (handlers and handlers.config.timer_notifications
+            and (handlers.config.long_session_minutes or handlers.config.shift_end)):
+        return asyncio.create_task(timer_alert_loop(application.bot, handlers))
+    return None
+
+
 async def run_staging_polling(application, *, init_directory=None):
     async with application:
         verify_staging_bot(application.bot)
@@ -870,6 +1264,7 @@ async def run_staging_polling(application, *, init_directory=None):
             await asyncio.to_thread(init_directory)
         updater = application.updater
         await application.start()
+        timer_alerts = None
         try:
             # PTB clears any webhook during polling bootstrap. The identity
             # guard above must succeed before reaching this call.
@@ -877,6 +1272,7 @@ async def run_staging_polling(application, *, init_directory=None):
                 allowed_updates=incoming_update_types(application), drop_pending_updates=False, bootstrap_retries=0,
                 error_callback=polling_error,
             )
+            timer_alerts = start_timer_alerts(application)
             LOG.info("Staging polling started for @%s. Press Ctrl+C to stop.", STAGING_BOT)
             await asyncio.Event().wait()
         finally:
@@ -884,6 +1280,9 @@ async def run_staging_polling(application, *, init_directory=None):
                 if updater.running:
                     await updater.stop()
             finally:
+                if timer_alerts:
+                    timer_alerts.cancel()
+                    await asyncio.gather(timer_alerts, return_exceptions=True)
                 await application.stop()
 
 
@@ -907,6 +1306,7 @@ async def run_webhook(config, application, *, serve_picker=False, init_directory
             await asyncio.to_thread(init_directory)
         await application.start()
         reminders = None
+        timer_alerts = None
         try:
             await runner.setup()
             await web.TCPSite(runner, "0.0.0.0", config.port).start()
@@ -917,6 +1317,7 @@ async def run_webhook(config, application, *, serve_picker=False, init_directory
                 )
             if config.reminders:
                 reminders = asyncio.create_task(reminder_loop(application.bot, config.reminder_ids))
+            timer_alerts = start_timer_alerts(application)
             ready.set()
             await stop.wait()
         finally:
@@ -924,9 +1325,10 @@ async def run_webhook(config, application, *, serve_picker=False, init_directory
             try:
                 await runner.cleanup()
             finally:
-                if reminders:
-                    reminders.cancel()
-                    await asyncio.gather(reminders, return_exceptions=True)
+                background = [task for task in (reminders, timer_alerts) if task]
+                for task in background:
+                    task.cancel()
+                await asyncio.gather(*background, return_exceptions=True)
                 await application.stop()
 
 
@@ -936,17 +1338,21 @@ async def main(config):
         tab_name=config.tab_name,
     )
     directory = None
+    time_store = None
     init_directory = None
     if config.staging:
         directory = DirectoryStore(store, config.allowed_ids, config.admin_ids)
+        time_store = TimeStore(directory)
+
         def init_directory():
             directory.prepare(config.employees, bootstrap=True)
+            time_store.prepare()
     else:
         await asyncio.to_thread(store.verify)
     picker_url = None
     if config.staging and config.mode == "webhook" and config.webhook_url.startswith("https://"):
         picker_url = config.webhook_url + PICKER_PATH
-    application = build_bot(config, store, picker_url=picker_url, directory=directory)
+    application = build_bot(config, store, picker_url=picker_url, directory=directory, time_store=time_store)
     if config.mode == "polling":
         await run_staging_polling(application, init_directory=init_directory)
     else:

@@ -47,6 +47,11 @@ class WorkRecord:
     cells: tuple
     employee_id: str
     productive: bool
+    record_id: str = ""
+    work_date: str = ""
+    duration_seconds: int | None = None
+    source: str = "LEGACY"
+    started_at: str = ""
 
 
 def service_factory(credentials):
@@ -117,14 +122,15 @@ class SheetsStore:
                         continue
                     contents = tuple(v.get("formattedValue", "") for v in values)
                     note = values[0].get("note", "")
-                    ident, productive = "", contents[2] != LUNCH
+                    ident, record_id, productive = "", "", contents[2] != LUNCH
                     if note.startswith("ww3:"):
                         try:
                             link = json.loads(note[4:])
                             ident, productive = str(link["employee"]), link["productive"] is True
+                            record_id = str(link.get("record_id", ""))
                         except (ValueError, KeyError, TypeError):
                             pass
-                    result.append(WorkRecord(contents, ident, productive))
+                    result.append(WorkRecord(contents, ident, productive, record_id))
         return result
 
     def records(self):
