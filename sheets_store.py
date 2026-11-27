@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
+import json
 
 import httplib2
 from google.auth.exceptions import GoogleAuthError
@@ -7,7 +8,7 @@ from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from work_hours import LUNCH, STAMP, exceeds_shift
+from work_hours import KYIV, LUNCH, STAMP, day_bounds, exceeds_shift, parse_duration, registration_utc
 
 METADATA_KEY = "ww"
 HEADERS = ["Имя пользователя", "ID Telegram", "Задача", "Дата", "Затраченное время"]
@@ -27,6 +28,9 @@ class Draft:
     stamp: datetime
     duration: str
     seconds: int
+    employee_id: str = ""
+    task_id: str = ""
+    productive: bool = True
 
     def cells(self):
         return [self.name, str(self.telegram_id), self.task, self.stamp.strftime(STAMP), self.duration]
@@ -36,6 +40,13 @@ class Draft:
 class SaveResult:
     review: bool
     duplicate: bool = False
+
+
+@dataclass(frozen=True)
+class WorkRecord:
+    cells: tuple
+    employee_id: str
+    productive: bool
 
 
 def service_factory(credentials):
@@ -91,6 +102,58 @@ class SheetsStore:
         except TRANSPORT_ERRORS:
             raise StorageError("Cannot read Google Sheets tab") from None
 
+    def _records(self, api):
+        tab = self.tab_name.replace("'", "''")
+        data = api.get(
+            spreadsheetId=self.spreadsheet_id, ranges=[f"'{tab}'!A2:E"],
+            fields="sheets(data(rowData(values(formattedValue,note))))",
+        ).execute(num_retries=0)
+        result = []
+        for sheet in data.get("sheets", []):
+            for grid in sheet.get("data", []):
+                for row in grid.get("rowData", []):
+                    values = row.get("values", [])
+                    if len(values) < 5:
+                        continue
+                    contents = tuple(v.get("formattedValue", "") for v in values)
+                    note = values[0].get("note", "")
+                    ident, productive = "", contents[2] != LUNCH
+                    if note.startswith("ww3:"):
+                        try:
+                            link = json.loads(note[4:])
+                            ident, productive = str(link["employee"]), link["productive"] is True
+                        except (ValueError, KeyError, TypeError):
+                            pass
+                    result.append(WorkRecord(contents, ident, productive))
+        return result
+
+    def records(self):
+        try:
+            with self.make_service() as service:
+                return self._records(service.spreadsheets())
+        except TRANSPORT_ERRORS:
+            raise StorageError("Cannot read work records") from None
+
+    def _needs_review(self, api, draft):
+        if not draft.employee_id:
+            return draft.task != LUNCH and exceeds_shift(
+                self._rows(api), draft.name, draft.stamp, draft.seconds, self.shift_minutes,
+            )
+        if not draft.productive:
+            return False
+        start, end = day_bounds(draft.stamp.astimezone(KYIV).date())
+        total = draft.seconds
+        for record in self._records(api):
+            if record.employee_id != draft.employee_id or not record.productive:
+                continue
+            try:
+                registered = registration_utc(record.cells[3])
+            except ValueError:
+                continue
+            if start <= registered < end:
+                total += parse_duration(record.cells[4]) or 0
+        return total > self.shift_minutes * 60
+
     def _receipt(self, api, update_id):
         try:
             item = api.developerMetadata().get(
@@ -112,9 +175,14 @@ class SheetsStore:
         try:
             with self.make_service() as service:
                 api = service.spreadsheets()
-                review = draft.task != LUNCH and exceeds_shift(
-                    self._rows(api), draft.name, draft.stamp, draft.seconds, self.shift_minutes,
-                )
+                review = self._needs_review(api, draft)
+                values = [{"userEnteredValue": {"stringValue": value}} for value in draft.cells()]
+                fields = "userEnteredValue"
+                if draft.employee_id:
+                    values[0]["note"] = "ww3:" + json.dumps({
+                        "employee": draft.employee_id, "task": draft.task_id, "productive": draft.productive,
+                    }, separators=(",", ":"))
+                    fields += ",note"
                 # Sheets commits both requests together. A repeated metadata ID
                 # rejects the batch before a second row can be appended.
                 requests = [
@@ -127,10 +195,8 @@ class SheetsStore:
                     }}},
                     {"appendCells": {
                         "sheetId": self.tab_id,
-                        "rows": [{"values": [
-                            {"userEnteredValue": {"stringValue": value}} for value in draft.cells()
-                        ]}],
-                        "fields": "userEnteredValue",
+                        "rows": [{"values": values}],
+                        "fields": fields,
                     }},
                 ]
                 try:

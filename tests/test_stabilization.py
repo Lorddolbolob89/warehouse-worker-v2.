@@ -50,6 +50,8 @@ class TelegramMock(BaseRequest):
         operation = url.rsplit("/", 1)[-1]
         if operation == "getMe":
             result = TEST_IDENTITY
+        elif operation == "answerCallbackQuery":
+            result = True
         elif operation == "sendMessage":
             values = request_data.parameters
             chat_id = values["chat_id"]
@@ -393,6 +395,16 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.backend.receipts[123]["location"], {"sheetId": 0})
         self.assertEqual(self.backend.store().save(self.draft), SaveResult(False, duplicate=True))
         self.assertEqual(self.backend.rows, [expected])
+
+    def test_stage3_write_keeps_five_values_and_links_employee_via_note(self):
+        draft = Draft(125, EMPLOYEE, USER, LUNCH, NOW, "00:30:00", 1800, "employee-id", "task-id", False)
+        self.backend.store().save(draft)
+        self.assertEqual(self.backend.rows, [draft.cells()])
+        batch = self.backend.api.batchUpdate.call_args.kwargs["body"]
+        row = batch["requests"][1]["appendCells"]["rows"][0]["values"]
+        self.assertEqual(len(row), 5)
+        self.assertEqual(json.loads(row[0]["note"][4:]),
+                         {"employee": "employee-id", "task": "task-id", "productive": False})
 
     def test_response_loss_after_commit_does_not_duplicate(self):
         self.backend.failure = "lost-response"
