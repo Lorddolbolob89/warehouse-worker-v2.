@@ -24,7 +24,7 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ConversationHandler, MessageHandler, filters
 
 from sheets_store import Draft, SheetsStore, StorageError, service_factory
-from work_hours import KYIV, LUNCH, format_duration, parse_duration, report_bounds, totals
+from work_hours import KYIV, LUNCH, format_duration, parse_manual_duration, report_bounds, totals
 
 LOG = logging.getLogger(__name__)
 EMPLOYEE, TASK, TIME = range(3)
@@ -177,6 +177,14 @@ def keyboard(values):
     return ReplyKeyboardMarkup([[value] for value in (*values, CANCEL)], one_time_keyboard=True)
 
 
+DURATION_KEYBOARD = ReplyKeyboardMarkup(
+    [["15 мин", "30 мин"], ["1 ч", "2 ч"], [CANCEL]],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
+DURATION_HINT = "Выбери кнопку или отправь число минут. Например, 90 = 1 час 30 минут. Можно написать 1:30."
+
+
 class Handlers:
     def __init__(self, store, employees, admins, clock=lambda: datetime.now(KYIV)):
         self.store = store
@@ -213,26 +221,27 @@ class Handlers:
             await reply(update.message, "Пожалуйста, выберите задачу из списка.")
             return TASK
         context.user_data["task"] = task
-        await reply(update.message, "Введите длительность в формате ЧЧ:ММ:СС, например 02:05:00.",
-                    reply_markup=ReplyKeyboardRemove())
+        await reply(update.message, DURATION_HINT, reply_markup=DURATION_KEYBOARD)
         return TIME
 
     async def time_entered(self, update, context):
         value = update.message.text.strip()
         if value.casefold() == CANCEL.casefold():
             return await self.cancel(update, context)
-        seconds = parse_duration(value)
+        seconds = parse_manual_duration(value)
         if seconds is None:
-            await reply(update.message, "Введите время от 00:00:01 до 23:59:59 в формате ЧЧ:ММ:СС.")
+            await reply(update.message,
+                        "Время должно быть больше нуля и меньше суток. Отправь исправление новым сообщением. "
+                        + DURATION_HINT, reply_markup=DURATION_KEYBOARD)
             return TIME
         pending = context.user_data.get("pending")
-        if pending and pending.duration != value:
+        if pending and pending.seconds != seconds:
             await reply(update.message, "Повторите прежнюю длительность или введите /cancel и уточните статус у руководителя.")
             return TIME
         if not pending:
             pending = Draft(
                 update.update_id, context.user_data["employee"], update.effective_user.id,
-                context.user_data["task"], self.clock().astimezone(KYIV), value, seconds,
+                context.user_data["task"], self.clock().astimezone(KYIV), format_duration(seconds).zfill(8), seconds,
             )
             context.user_data["pending"] = pending
         try:
@@ -245,7 +254,7 @@ class Handlers:
         response = "Запись уже сохранена." if result.duplicate else "Данные успешно отправлены!"
         if result.review:
             response += " Сумма по выбранному имени за день регистрации превысила лимит. Запись отмечена для проверки."
-        await reply(update.message, response + " Введите /start для новой записи.")
+        await reply(update.message, response + " Введите /start для новой записи.", reply_markup=ReplyKeyboardRemove())
         if not result.duplicate:
             mark = f"\nТребуется проверка суммы за день · Update {pending.update_id}" if result.review else ""
             await notify(context.bot, self.admins,

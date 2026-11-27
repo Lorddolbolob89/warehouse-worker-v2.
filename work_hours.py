@@ -17,6 +17,29 @@ def parse_duration(value):
     return total if hours <= 23 and total > 0 else None
 
 
+def parse_manual_duration(value):
+    value = value.strip().casefold()
+    if re.fullmatch(r"[0-9]{1,4}", value):
+        total = int(value) * 60
+    elif match := re.fullmatch(r"([0-9]{1,2})\s*[:;]\s*([0-9]{1,2})(?:\s*[:;]\s*([0-9]{1,2}))?", value):
+        hours, minutes, seconds = (int(part or 0) for part in match.groups())
+        if minutes >= 60 or seconds >= 60:
+            return None
+        total = hours * 3600 + minutes * 60 + seconds
+    elif match := re.fullmatch(
+        r"(?:([0-9]{1,2})\s*(?:ч|час|часа|часов|год|година|години|годин)\s*)?"
+        r"(?:([0-9]{1,4})\s*(?:м|мин|минута|минуты|минут|хв|хвилина|хвилини|хвилин))?",
+        value,
+    ):
+        hours, minutes = (int(part or 0) for part in match.groups())
+        if match.group(1) is not None and minutes >= 60:
+            return None
+        total = hours * 3600 + minutes * 60
+    else:
+        return None
+    return total if 0 < total < 24 * 3600 else None
+
+
 def format_duration(seconds):
     hours, remaining = divmod(seconds, 3600)
     minutes, seconds = divmod(remaining, 60)

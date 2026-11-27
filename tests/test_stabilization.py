@@ -17,7 +17,7 @@ from telegram_bot_final import (
     STAGING_BOT, STAGING_TITLE, Config, ConfigError,
     build_bot, create_waiting_app, create_web_app, next_reminder, notify, run_staging_polling, run_webhook,
 )
-from work_hours import KYIV, LUNCH, day_bounds, format_duration, parse_duration, registration_utc, report_bounds
+from work_hours import KYIV, LUNCH, day_bounds, format_duration, parse_duration, parse_manual_duration, registration_utc, report_bounds
 
 NOW = datetime(2026, 11, 25, 17, 0, 10, tzinfo=KYIV)
 EMPLOYEE = "Тестовый сотрудник"
@@ -32,6 +32,7 @@ TEST_IDENTITY = {"id": 12345, "is_bot": True, "first_name": "WarehouseTest", "us
 class TelegramMock(BaseRequest):
     def __init__(self):
         self.messages = []
+        self.markup = []
         self.fail_to = None
 
     @property
@@ -55,6 +56,7 @@ class TelegramMock(BaseRequest):
                 return 403, b'{"ok":false,"error_code":403,"description":"Test rejection"}'
             text = values["text"]
             self.messages.append((chat_id, text))
+            self.markup.append(values.get("reply_markup"))
             result = {"message_id": 900, "date": int(NOW.timestamp()),
                       "chat": {"id": chat_id, "type": "private"}, "text": text}
         else:
@@ -114,7 +116,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_clears_draft(self):
         await self.enter_duration()
         await self.send("/cancel")
-        await self.send("01:00:00")
+        await self.send("1;00;00")
         self.store.save.assert_not_called()
         self.assertEqual(self.telegram.messages[-1], (USER, "Операция отменена."))
 
@@ -133,10 +135,22 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ADMIN, [chat for chat, _ in self.telegram.messages])
         await self.send("02:00:00")
         self.assertEqual(self.store.save.call_count, 1)
-        await self.send("01:00:00")
+        await self.send("60")
         first, second = self.store.save.call_args_list
         self.assertIs(first.args[0], second.args[0])
         self.assertTrue(self.telegram.messages[-2][1].startswith("Данные успешно"))
+
+    async def test_duration_buttons_and_bad_input_keep_user_on_duration_step(self):
+        await self.enter_duration()
+        offered = self.telegram.markup[-1]["keyboard"]
+        self.assertEqual(offered[0][1]["text"], "30 мин")
+        await self.send("1;99")
+        self.store.save.assert_not_called()
+        self.assertIn("новым сообщением", self.telegram.messages[-1][1])
+        self.assertEqual(self.telegram.markup[-1]["keyboard"], offered)
+        await self.send("30 мин")
+        self.assertEqual(self.store.save.call_args.args[0].duration, "00:30:00")
+        self.assertTrue(self.telegram.markup[-2]["remove_keyboard"])
 
     async def test_webhook_deduplicates_concurrent_updates(self):
         first = self.message("/start")
@@ -405,6 +419,16 @@ class TimeAndConfigTests(unittest.TestCase):
                 self.assertIsNone(parse_duration(invalid))
         self.assertEqual(parse_duration("00:00:01"), 1)
         self.assertEqual(format_duration(99_900), "27:45:00")
+
+    def test_manual_duration_accepts_minutes_units_colons_and_semicolons(self):
+        for value in ("90", "90 мин", "90 хв", "1 ч 30 мин", "1год 30хв", "1:30", "1 ; 30", "1:30;00"):
+            with self.subTest(value=value):
+                self.assertEqual(parse_manual_duration(value), 5400)
+        for value in ("", "0", "00;00;00", "1;60", "2:00:60", "1.30", "1440", "24:00", "1 ч 70 мин"):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_manual_duration(value))
+        self.assertEqual(parse_manual_duration("23;59;59"), 86399)
+        self.assertIsNone(parse_duration("90"))
 
     def test_legacy_date_and_dst(self):
         self.assertEqual(registration_utc("2025-05-09 10:01:06"), datetime(2025, 5, 9, 7, 1, 6, tzinfo=UTC))
