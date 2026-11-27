@@ -116,6 +116,7 @@ class DirectoryStore:
         self.spreadsheet_id = journal.spreadsheet_id
         self.allowed_ids = frozenset(map(str, allowed_ids))
         self.admin_ids = tuple(map(str, admin_ids))
+        self.generation = object()
 
     def _meta(self, api):
         result = api.get(
@@ -130,7 +131,27 @@ class DirectoryStore:
         return ids, max(versions, default=None)
 
     def _batch(self, api, requests):
-        api.batchUpdate(spreadsheetId=self.spreadsheet_id, body={"requests": requests}).execute(num_retries=0)
+        try:
+            api.batchUpdate(spreadsheetId=self.spreadsheet_id, body={"requests": requests}).execute(num_retries=0)
+        finally:
+            # A timed-out mutation might still have been committed by Sheets.
+            self.generation = object()
+
+    def panel_admins(self):
+        try:
+            with self.make_service() as service:
+                rows = service.spreadsheets().values().batchGet(
+                    spreadsheetId=self.spreadsheet_id, ranges=["Employees!A:I"], valueRenderOption="FORMATTED_VALUE",
+                ).execute(num_retries=0)["valueRanges"][0].get("values", [])
+        except (KeyError, IndexError, *TRANSPORT_ERRORS):
+            raise StorageError("Cannot verify panel access") from None
+        if not rows or tuple(rows[0]) != SCHEMA["Employees"]:
+            raise StorageError("Employee headers do not match")
+        employees = [e for _, e in self._parse(rows, Employee).values() if e.telegram_id]
+        if len({e.telegram_id for e in employees}) != len(employees):
+            raise StorageError("Employee Telegram bindings are not unique")
+        return {e.telegram_id: e.employee_id for e in employees
+                if e.status == "active" and e.role == "admin" and e.telegram_id in self.allowed_ids}
 
     def _snapshot(self, api, meta=None):
         ids, revision = meta or self._meta(api)

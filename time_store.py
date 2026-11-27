@@ -183,10 +183,27 @@ class TimeStore:
         def read(api, state):
             person = self.account(state, actor, admin=admin) if actor is not None else None
             active, logs = self._read(api, state)
-            selection = [replace(s, status="SYNC_PENDING") if stable_id("finish", s.session_id) in logs else s
-                         for _, s in active.values()
-                         if s.status == "ACTIVE" and (admin or not person or s.employee_id == person.employee_id)]
-            return sorted(selection, key=lambda s: instant(s.started_at))
+            return [s for s in self._active(active, logs) if admin or not person or s.employee_id == person.employee_id]
+        return self._reader(read)
+
+    @staticmethod
+    def _active(sessions, logs):
+        return sorted(
+            (replace(s, status="SYNC_PENDING") if stable_id("finish", s.session_id) in logs else s
+             for _, s in sessions.values() if s.status == "ACTIVE"),
+            key=lambda s: instant(s.started_at),
+        )
+
+    def panel_snapshot(self):
+        def read(api, state):
+            legacy = self.journal._records(api)
+            sessions, logs = self._read(api, state)
+            return (
+                tuple(e for _, e in state.employees.values()),
+                self._active(sessions, logs),
+                tuple(l for _, l in logs.values()),
+                sum(not r.record_id for r in legacy),
+            )
         return self._reader(read)
 
     def records(self):

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <title>Warehouse Control Center</title>
+  <link rel="stylesheet" href="/control/app.css">
+  <script src="/control/app.js" defer></script>
+</head>
+<body>
+  <section class="login" id="login" hidden>
+    <div class="login-card">
+      <span class="brand-mark" aria-hidden="true">W</span>
+      <h1>Warehouse<br>Control Center</h1>
+      <p>Подтверди вход в тестовом Telegram-боте с аккаунта администратора.</p>
+      <button class="primary" id="login-start" type="button">Войти через Telegram</button>
+      <div id="challenge" hidden>
+        <p>Код сверки</p><strong id="verify-code" class="verify-code"></strong>
+        <p>Сверь код в боте и подтверди вход. Эта вкладка откроется автоматически.</p>
+        <a class="primary" id="telegram-link" target="_blank" rel="noopener noreferrer">Открыть Telegram ↗</a>
+      </div>
+      <p id="login-status" class="notice" role="status" hidden></p>
+    </div>
+  </section>
+  <div class="shell" id="shell" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="/control" aria-label="Warehouse Control Center">
+        <span class="brand-mark" aria-hidden="true">W</span>
+        <span>Warehouse<span class="brand-sub">Control Center</span></span>
+      </a>
+      <nav aria-label="Разделы панели">
+        <a id="nav-overview" href="/control"><span aria-hidden="true">▦</span> Обзор</a>
+        <a id="nav-active" href="/control/active"><span aria-hidden="true">◷</span> Активные работы</a>
+      </nav>
+      <div class="rail-note"><span></span> Тестовый контур</div>
+    </aside>
+    <main>
+      <div class="topbar">
+        <div class="breadcrumbs">Управление складом <span> / </span><strong id="breadcrumb"></strong></div>
+        <div class="actions">
+          <button class="ghost" id="theme" type="button" aria-label="Переключить тему" title="Переключить тему">☀</button>
+          <button class="ghost signout" id="logout" type="button">Выйти</button>
+        </div>
+      </div>
+      <header class="page-head">
+        <div>
+          <h1 id="heading"></h1>
+          <p id="subtitle"></p>
+        </div>
+        <p class="freshness" id="freshness" aria-live="polite">Загружаем данные…</p>
+      </header>
+      <p id="data-status" class="notice" role="status" hidden></p>
+      <section id="overview" aria-label="Обзор" hidden>
+        <form id="period-form" class="filters">
+          <label>Период
+            <select id="period">
+              <option value="today">Сегодня</option><option value="yesterday">Вчера</option>
+              <option value="week" selected>Текущая неделя</option><option value="month">Текущий месяц</option>
+              <option value="custom">Произвольный период</option>
+            </select>
+          </label>
+          <div class="date-range" id="date-range" hidden>
+            <label>С <input type="date" id="date-from"></label>
+            <label>По <input type="date" id="date-to"></label>
+            <button class="primary" type="submit">Применить</button>
+          </div>
+          <span class="range-caption" id="range-label"></span>
+        </form>
+        <div class="kpis" id="kpis" aria-label="Показатели"></div>
+        <div class="charts" id="charts" hidden>
+          <article class="panel chart-wide">
+            <div class="panel-head"><h2>Динамика работ</h2><span>По дням</span></div>
+            <canvas id="daily-chart" role="img" aria-label="График времени дополнительных работ по дням"></canvas>
+            <p class="chart-empty" id="daily-empty" hidden>За этот период дополнительных работ нет.</p>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Время по процессам</h2><span>Часы</span></div>
+            <div id="category-chart" class="bars"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Способы регистрации</h2><span>Записи</span></div>
+            <div id="source-chart" class="bars"></div>
+          </article>
+          <article class="panel chart-wide">
+            <div class="panel-head"><h2>Время по сотрудникам</h2><span>Дополнительные работы</span></div>
+            <div id="employee-chart" class="bars"></div>
+          </article>
+        </div>
+        <p id="legacy" class="footnote"></p>
+      </section>
+      <section id="active" aria-label="Активные работы" hidden>
+        <div class="filters">
+          <label>Сотрудник <select id="employee"><option value="">Все сотрудники</option></select></label>
+          <label>Процесс <select id="task"><option value="">Все процессы</option></select></label>
+          <button id="refresh" class="ghost" type="button">Обновить</button>
+        </div>
+        <article class="panel active-panel">
+          <div class="panel-head"><h2>Открытые сессии</h2><span id="active-count"></span></div>
+          <table>
+            <thead><tr><th>Сотрудник</th><th>Процесс</th><th>Начало</th><th>Длительность</th><th>Статус</th></tr></thead>
+            <tbody id="active-rows"></tbody>
+          </table>
+          <p class="chart-empty" id="active-empty" hidden>Активных работ по выбранным фильтрам нет.</p>
+        </article>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

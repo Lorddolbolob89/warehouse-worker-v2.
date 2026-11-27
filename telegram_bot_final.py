@@ -24,6 +24,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ConversationHandler, MessageHandler, filters
 
+from control_center import ControlCenter, panel_origin
 from directory_store import DirectoryError, DirectoryStore
 from sheets_store import Draft, SheetsStore, StorageError, service_factory
 from time_store import Manual, TimeStore, alert_kinds, instant, local_interval
@@ -69,6 +70,7 @@ class Config:
     long_session_minutes: int = 480
     shift_end: time | None = time(17)
     timer_notifications: bool = True
+    control_origin: str = ""
 
     @classmethod
     def from_env(cls, env=None, *, staging=False, transport="webhook"):
@@ -161,6 +163,14 @@ class Config:
         shift_end = ((get("SHIFT_END_LOCAL") if staging else None) or "17:00").strip()
         if shift_end != "off" and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", shift_end):
             raise ConfigError("Set SHIFT_END_LOCAL to HH:MM or off")
+        control_origin = ""
+        if staging and integer("ENABLE_CONTROL_CENTER", "0", 0, 1):
+            if mode != "webhook":
+                raise ConfigError("Control Center requires staging webhook mode")
+            try:
+                control_origin = panel_origin((get("PANEL_ORIGIN") or webhook_url).strip().rstrip("/"))
+            except ValueError as error:
+                raise ConfigError(str(error)) from None
         return cls(
             token, secret, webhook_url, register, integer("PORT", "10000", 1, 65535),
             spreadsheet_id, integer("GOOGLE_SHEET_TAB_ID", "0", 0, 2_147_483_647),
@@ -170,6 +180,7 @@ class Config:
             integer("LONG_SESSION_MINUTES", "480", 0, 10080) if staging else 480,
             None if shift_end == "off" else time.fromisoformat(shift_end),
             bool(integer("ENABLE_TIMER_NOTIFICATIONS", "1", 0, 1)) if staging else True,
+            control_origin,
         )
 
 
@@ -1073,8 +1084,45 @@ class TimerHandlers(DirectoryHandlers):
         context.user_data.pop("timer_admin_form", None)
 
 
+def install_panel_bot(application, panel, private):
+    async def start_access(update, context):
+        try:
+            token = context.args[0][4:]
+            code = await panel.prompt(token, update.effective_user.id)
+        except StorageError:
+            await reply(update.message, "Проверка доступа недоступна. Повтори позже.")
+            return
+        if not code:
+            await reply(update.message, "Запрос недействителен или у аккаунта нет права входа в панель.")
+            return
+        await reply(update.message, f"Вход в Warehouse Control Center. Код сверки: {code}.\n"
+                    "Подтверди, только если ты сам открыл панель и в твоём браузере показан этот код.",
+                    reply_markup=inline_grid([[("Подтвердить вход", "wcc." + token)]]))
+
+    async def confirm_access(update, context):
+        query = update.callback_query
+        if (update.effective_chat is None or update.effective_chat.type != "private"
+                or update.effective_user is None):
+            return
+        try:
+            await query.answer()
+        except TelegramError:
+            LOG.warning("Could not acknowledge control center callback")
+        try:
+            accepted = await panel.approve(query.data[4:], update.effective_user.id)
+        except StorageError:
+            await reply(query.message, "Проверка доступа недоступна. Повтори позже.")
+            return
+        await reply(query.message, "Вход подтверждён. Вернись в браузер." if accepted
+                    else "Запрос уже обработан, истёк или недоступен этому аккаунту.")
+
+    application.add_handler(CommandHandler("start", start_access, filters=private & filters.Regex(
+        r"^/start(?:@[A-Za-z0-9_]+)? wcc_[A-Za-z0-9_-]{32}$")))
+    application.add_handler(CallbackQueryHandler(confirm_access, pattern=r"^wcc\.[A-Za-z0-9_-]{32}$"))
+
+
 def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_url=None, directory=None,
-              time_store=None):
+              time_store=None, panel=None):
     builder = Application.builder().concurrent_updates(False)
     application = (builder.bot(bot) if bot else builder.token(config.token)).build()
     if time_store:
@@ -1088,6 +1136,9 @@ def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_
     allowed_ids = getattr(config, "allowed_ids", ())
     if allowed_ids:
         private = private & filters.User(user_id=allowed_ids)
+    if panel:
+        application.bot_data["control_center"] = panel
+        install_panel_bot(application, panel, private)
     text = private & filters.TEXT & ~filters.COMMAND
     entry = [CommandHandler("start", handlers.start, filters=private)]
     fallbacks = [CommandHandler("cancel", handlers.cancel, filters=private)]
@@ -1134,7 +1185,7 @@ async def log_update_error(update, context):
     LOG.error("Unhandled Telegram processing error (%s)", type(context.error).__name__)
 
 
-def create_web_app(application, secret, *, seen_limit=4096, ready=None, serve_picker=False):
+def create_web_app(application, secret, *, seen_limit=4096, ready=None, serve_picker=False, panel=None):
     app = web.Application(client_max_size=128 * 1024)
     gate = asyncio.Lock()
     seen = OrderedDict()
@@ -1175,6 +1226,8 @@ def create_web_app(application, secret, *, seen_limit=4096, ready=None, serve_pi
     if serve_picker:
         for suffix, asset in (("", "index.html"), ("/style.css", "style.css"), ("/picker.js", "picker.js")):
             app.router.add_get(PICKER_PATH + suffix, picker_asset(asset))
+    if panel:
+        panel.mount(app)
     return app
 
 
@@ -1289,7 +1342,8 @@ async def run_staging_polling(application, *, init_directory=None):
 async def run_webhook(config, application, *, serve_picker=False, init_directory=None):
     ready = asyncio.Event()
     runner = web.AppRunner(
-        create_web_app(application, config.webhook_secret, ready=ready, serve_picker=serve_picker),
+        create_web_app(application, config.webhook_secret, ready=ready, serve_picker=serve_picker,
+                       panel=application.bot_data.get("control_center")),
         access_log=None, shutdown_timeout=20,
     )
     stop = asyncio.Event()
@@ -1352,7 +1406,11 @@ async def main(config):
     picker_url = None
     if config.staging and config.mode == "webhook" and config.webhook_url.startswith("https://"):
         picker_url = config.webhook_url + PICKER_PATH
-    application = build_bot(config, store, picker_url=picker_url, directory=directory, time_store=time_store)
+    panel = (ControlCenter(time_store, config.control_origin, STAGING_BOT,
+                           config.long_session_minutes, config.shift_end) if config.staging and config.control_origin
+             else None)
+    application = build_bot(config, store, picker_url=picker_url, directory=directory, time_store=time_store,
+                            panel=panel)
     if config.mode == "polling":
         await run_staging_polling(application, init_directory=init_directory)
     else:
