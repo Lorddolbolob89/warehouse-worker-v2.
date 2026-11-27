@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Затраченное время</title>
+  <link rel="stylesheet" href="/duration-picker/style.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="/duration-picker/picker.js" defer></script>
+</head>
+<body>
+  <main class="picker">
+    <header>
+      <h1>Затраченное время</h1>
+    </header>
+    <div class="columns">
+      <div class="column">
+        <span id="hours-label">Часы</span>
+        <div class="wheel" id="hours" role="spinbutton" tabindex="0" aria-labelledby="hours-label"
+             aria-valuemin="0" aria-valuemax="23" aria-valuenow="0">
+          <div class="options" aria-hidden="true"></div>
+        </div>
+      </div>
+      <div class="column">
+        <span id="minutes-label">Минуты</span>
+        <div class="wheel" id="minutes" role="spinbutton" tabindex="0" aria-labelledby="minutes-label"
+             aria-valuemin="0" aria-valuemax="59" aria-valuenow="0">
+          <div class="options" aria-hidden="true"></div>
+        </div>
+      </div>
+    </div>
+    <button class="save" id="save" type="button" disabled>Сохранить</button>
+    <p id="status" role="status" hidden></p>
+  </main>
+</body>
+</html>

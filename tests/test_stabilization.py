@@ -5,6 +5,7 @@ import json
 import os
 from threading import Event
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -80,7 +81,8 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         cfg = SimpleNamespace(employees=(EMPLOYEE,), admin_ids=(ADMIN,))
         self.store = Mock(spec=SheetsStore)
         self.store.save.return_value = SaveResult(review=False)
-        self.bot = build_bot(cfg, self.store, bot=bot, clock=lambda: NOW)
+        self.bot = build_bot(cfg, self.store, bot=bot, clock=lambda: NOW,
+                             picker_url="https://warehouse-test.onrender.com/duration-picker")
         self.app = create_web_app(self.bot, SECRET)
         self.webhook = hook(self.app)
         await self.bot.initialize()
@@ -105,6 +107,20 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def enter_duration(self):
         for text in ("/start", EMPLOYEE, TASK):
             await self.send(text)
+
+    def picker_draft(self):
+        button = self.telegram.markup[-1]["keyboard"][0][0]
+        self.assertEqual(button["text"], "Часы и минуты")
+        return parse_qs(urlsplit(button["web_app"]["url"]).query)["draft"][0]
+
+    async def send_picker(self, draft, hours, minutes):
+        update = self.message("")
+        update["message"].pop("text")
+        update["message"]["web_app_data"] = {
+            "data": json.dumps({"draft": draft, "hours": hours, "minutes": minutes}),
+            "button_text": "Часы и минуты",
+        }
+        self.assertEqual((await self.webhook(fake_request(update))).status, 200)
 
     async def test_manual_scenario_keeps_legacy_five_cells(self):
         await self.enter_duration()
@@ -143,7 +159,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_duration_buttons_and_bad_input_keep_user_on_duration_step(self):
         await self.enter_duration()
         offered = self.telegram.markup[-1]["keyboard"]
-        self.assertEqual(offered[0][1]["text"], "30 мин")
+        self.assertEqual(offered[1][1]["text"], "30 мин")
         await self.send("1;99")
         self.store.save.assert_not_called()
         self.assertIn("новым сообщением", self.telegram.messages[-1][1])
@@ -151,6 +167,28 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         await self.send("30 мин")
         self.assertEqual(self.store.save.call_args.args[0].duration, "00:30:00")
         self.assertTrue(self.telegram.markup[-2]["remove_keyboard"])
+
+    async def test_picker_saves_selected_hours_and_minutes(self):
+        await self.enter_duration()
+        draft = self.picker_draft()
+        await self.send_picker(draft, 1, 35)
+        saved = self.store.save.call_args.args[0]
+        self.assertEqual(saved.duration, "01:35:00")
+        self.assertEqual(saved.seconds, 5700)
+        await self.send_picker(draft, 1, 35)
+        self.store.save.assert_called_once()
+
+    async def test_picker_rejects_stale_and_invalid_selection_without_losing_task(self):
+        await self.enter_duration()
+        old = self.picker_draft()
+        await self.enter_duration()
+        current = self.picker_draft()
+        self.assertNotEqual(old, current)
+        for draft, h, m in ((old, 1, 20), (current, 0, 0), (current, 1, 60), (current, True, 5)):
+            await self.send_picker(draft, h, m)
+            self.store.save.assert_not_called()
+        await self.send_picker(current, 0, 35)
+        self.assertEqual(self.store.save.call_args.args[0].duration, "00:35:00")
 
     async def test_webhook_deduplicates_concurrent_updates(self):
         first = self.message("/start")

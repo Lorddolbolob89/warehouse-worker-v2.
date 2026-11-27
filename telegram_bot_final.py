@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import re
+from secrets import token_urlsafe
 import signal
 from urllib.parse import urlsplit
 
@@ -19,7 +20,7 @@ from google.auth.credentials import Credentials as GoogleCredentials
 from google.auth.exceptions import GoogleAuthError
 from google.oauth2.credentials import Credentials as OAuthCredentials
 from google.oauth2.service_account import Credentials
-from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ConversationHandler, MessageHandler, filters
 
@@ -183,22 +184,34 @@ DURATION_KEYBOARD = ReplyKeyboardMarkup(
     one_time_keyboard=True,
 )
 DURATION_HINT = "Выбери кнопку или отправь число минут. Например, 90 = 1 час 30 минут. Можно написать 1:30."
+PICKER_PATH = "/duration-picker"
+PICKER_LABEL = "Часы и минуты"
+PICKER_ASSETS = Path(__file__).with_name("duration_picker")
 
 
 class Handlers:
-    def __init__(self, store, employees, admins, clock=lambda: datetime.now(KYIV)):
+    def __init__(self, store, employees, admins, clock=lambda: datetime.now(KYIV), picker_url=None):
         self.store = store
         self.employees = employees
         self.admins = admins
         self.clock = clock
+        self.picker_url = picker_url
+
+    def duration_keyboard(self, context):
+        nonce = context.user_data.get("picker_nonce")
+        if not self.picker_url or not nonce:
+            return DURATION_KEYBOARD
+        button = KeyboardButton(PICKER_LABEL, web_app=WebAppInfo(f"{self.picker_url}?draft={nonce}"))
+        return ReplyKeyboardMarkup(
+            [[button], *DURATION_KEYBOARD.keyboard], resize_keyboard=True, one_time_keyboard=True,
+        )
 
     async def start(self, update, context):
         pending = context.user_data.get("pending")
         if pending:
             await reply(update.message, "Запись ожидает подтверждения. Повторите прежнюю длительность или введите /cancel.")
             return TIME
-        context.user_data.pop("employee", None)
-        context.user_data.pop("task", None)
+        self.clear_draft(context)
         await reply(update.message, "Выберите сотрудника:", reply_markup=keyboard(self.employees))
         return EMPLOYEE
 
@@ -221,7 +234,9 @@ class Handlers:
             await reply(update.message, "Пожалуйста, выберите задачу из списка.")
             return TASK
         context.user_data["task"] = task
-        await reply(update.message, DURATION_HINT, reply_markup=DURATION_KEYBOARD)
+        if self.picker_url:
+            context.user_data["picker_nonce"] = token_urlsafe(16)
+        await reply(update.message, DURATION_HINT, reply_markup=self.duration_keyboard(context))
         return TIME
 
     async def time_entered(self, update, context):
@@ -232,8 +247,30 @@ class Handlers:
         if seconds is None:
             await reply(update.message,
                         "Время должно быть больше нуля и меньше суток. Отправь исправление новым сообщением. "
-                        + DURATION_HINT, reply_markup=DURATION_KEYBOARD)
+                        + DURATION_HINT, reply_markup=self.duration_keyboard(context))
             return TIME
+        return await self.save_duration(update, context, seconds)
+
+    async def picker_entered(self, update, context):
+        try:
+            raw = update.message.web_app_data.data
+            payload = json.loads(raw) if len(raw) <= 256 else None
+        except (ValueError, TypeError):
+            payload = None
+        nonce = context.user_data.get("picker_nonce")
+        if not self.picker_url or not nonce or not isinstance(payload, dict) or payload.get("draft") != nonce:
+            await reply(update.message, "Открой «Часы и минуты» заново для текущей работы.",
+                        reply_markup=self.duration_keyboard(context))
+            return TIME
+        hours, minutes = payload.get("hours"), payload.get("minutes")
+        if (type(hours) is not int or not 0 <= hours <= 23
+                or type(minutes) is not int or not 0 <= minutes <= 59 or hours + minutes == 0):
+            await reply(update.message, "Выбери время больше нуля и меньше суток.",
+                        reply_markup=self.duration_keyboard(context))
+            return TIME
+        return await self.save_duration(update, context, hours * 3600 + minutes * 60)
+
+    async def save_duration(self, update, context, seconds):
         pending = context.user_data.get("pending")
         if pending and pending.seconds != seconds:
             await reply(update.message, "Повторите прежнюю длительность или введите /cancel и уточните статус у руководителя.")
@@ -263,7 +300,7 @@ class Handlers:
 
     @staticmethod
     def clear_draft(context):
-        for key in ("employee", "task", "pending"):
+        for key in ("employee", "task", "pending", "picker_nonce"):
             context.user_data.pop(key, None)
 
     async def cancel(self, update, context):
@@ -309,10 +346,10 @@ class Handlers:
         await reply(update.message, chunk)
 
 
-def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV)):
+def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV), picker_url=None):
     builder = Application.builder().concurrent_updates(False)
     application = (builder.bot(bot) if bot else builder.token(config.token)).build()
-    handlers = Handlers(store, config.employees, config.admin_ids, clock)
+    handlers = Handlers(store, config.employees, config.admin_ids, clock, picker_url)
     private = filters.ChatType.PRIVATE
     allowed_ids = getattr(config, "allowed_ids", ())
     if allowed_ids:
@@ -323,7 +360,10 @@ def build_bot(config, store, bot=None, clock=lambda: datetime.now(KYIV)):
         states={
             EMPLOYEE: [MessageHandler(text, handlers.employee_selected)],
             TASK: [MessageHandler(text, handlers.task_selected)],
-            TIME: [MessageHandler(text, handlers.time_entered)],
+            TIME: [
+                MessageHandler(private & filters.StatusUpdate.WEB_APP_DATA, handlers.picker_entered),
+                MessageHandler(text, handlers.time_entered),
+            ],
         },
         fallbacks=[CommandHandler("cancel", handlers.cancel, filters=private)],
         allow_reentry=True,
@@ -338,7 +378,7 @@ async def log_update_error(update, context):
     LOG.error("Unhandled Telegram processing error (%s)", type(context.error).__name__)
 
 
-def create_web_app(application, secret, *, seen_limit=4096, ready=None):
+def create_web_app(application, secret, *, seen_limit=4096, ready=None, serve_picker=False):
     app = web.Application(client_max_size=128 * 1024)
     gate = asyncio.Lock()
     seen = OrderedDict()
@@ -376,7 +416,21 @@ def create_web_app(application, secret, *, seen_limit=4096, ready=None):
     app.router.add_get("/", ping)
     app.router.add_get("/ping", ping)
     app.router.add_get("/ready", readiness)
+    if serve_picker:
+        for suffix, asset in (("", "index.html"), ("/style.css", "style.css"), ("/picker.js", "picker.js")):
+            app.router.add_get(PICKER_PATH + suffix, picker_asset(asset))
     return app
+
+
+def picker_asset(name):
+    async def serve(request):
+        return web.FileResponse(PICKER_ASSETS / name, headers={
+            "Cache-Control": "no-cache",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self' https://telegram.org; "
+                                       "style-src 'self'; base-uri 'none'; form-action 'none'",
+        })
+    return serve
 
 
 def next_reminder(now):
@@ -427,10 +481,11 @@ async def run_staging_polling(application):
                 await application.stop()
 
 
-async def run_webhook(config, application):
+async def run_webhook(config, application, *, serve_picker=False):
     ready = asyncio.Event()
     runner = web.AppRunner(
-        create_web_app(application, config.webhook_secret, ready=ready), access_log=None, shutdown_timeout=20,
+        create_web_app(application, config.webhook_secret, ready=ready, serve_picker=serve_picker),
+        access_log=None, shutdown_timeout=20,
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -473,11 +528,14 @@ async def main(config):
         tab_name=config.tab_name,
     )
     await asyncio.to_thread(store.verify, STAGING_TITLE if config.staging else None)
-    application = build_bot(config, store)
+    picker_url = None
+    if config.staging and config.mode == "webhook" and config.webhook_url.startswith("https://"):
+        picker_url = config.webhook_url + PICKER_PATH
+    application = build_bot(config, store, picker_url=picker_url)
     if config.mode == "polling":
         await run_staging_polling(application)
     else:
-        await run_webhook(config, application)
+        await run_webhook(config, application, serve_picker=picker_url is not None)
 
 
 def create_waiting_app():
