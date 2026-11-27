@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+!.env.staging.example
+credentials.json
+*service-account*.json
+legacy_employees.json
+.venv/
+.venv-staging/
+__pycache__/
+*.py[cod]
+.pytest_cache/

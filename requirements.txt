@@ -1,0 +1,8 @@
+aiohttp==3.14.5
+google-api-python-client==2.202.0
+google-auth==2.63.1
+google-auth-httplib2==0.4.4
+httplib2==0.32.1
+python-dotenv==1.2.4
+python-telegram-bot==22.8
+tzdata==2026.6
