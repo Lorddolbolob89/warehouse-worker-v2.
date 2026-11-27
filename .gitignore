@@ -4,6 +4,8 @@
 !.env.staging.example
 credentials.json
 *service-account*.json
+client_secret*.json
+staging-oauth*.json
 legacy_employees.json
 .venv/
 .venv-staging/

@@ -15,7 +15,9 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 from dotenv import dotenv_values, load_dotenv
+from google.auth.credentials import Credentials as GoogleCredentials
 from google.auth.exceptions import GoogleAuthError
+from google.oauth2.credentials import Credentials as OAuthCredentials
 from google.oauth2.service_account import Credentials
 from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.error import TelegramError
@@ -34,6 +36,7 @@ TASKS = (
 STAGING_BOT = "WMS_SKLAD_TEST_bot"
 STAGING_SPREADSHEET_HASH = "9b3b20b7b32d0ab39abae5533dc7bfdefab43cd96bf6607a82a1af8e7c8f15bf"
 STAGING_TITLE = "Warehouse_Worker_Test"
+SHEETS_SCOPES = ("https://www.googleapis.com/auth/spreadsheets",)
 
 
 class ConfigError(Exception):
@@ -54,7 +57,7 @@ class Config:
     shift_minutes: int
     reminders: bool
     reminder_ids: tuple
-    credentials: Credentials = field(repr=False)
+    credentials: GoogleCredentials = field(repr=False)
     mode: str = "webhook"
     tab_name: str = "Sheet1"
     allowed_ids: tuple = ()
@@ -126,14 +129,21 @@ class Config:
             raise ConfigError("Invalid legacy roster")
         payload = get("GOOGLE_SERVICE_ACCOUNT_JSON")
         credentials_file = get("GOOGLE_APPLICATION_CREDENTIALS")
-        if staging and (payload or not credentials_file):
-            raise ConfigError("Set a dedicated staging GOOGLE_APPLICATION_CREDENTIALS file")
-        if bool(payload) == bool(credentials_file):
-            raise ConfigError("Set one Google credentials source")
-        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        oauth_file = get("GOOGLE_OAUTH_TOKEN_FILE")
         try:
-            credentials = (Credentials.from_service_account_info(json.loads(payload), scopes=scopes)
-                           if payload else Credentials.from_service_account_file(credentials_file, scopes=scopes))
+            if oauth_file:
+                if not staging or payload:
+                    raise ConfigError("Google user OAuth is allowed only in staging without inline service credentials")
+                credentials = OAuthCredentials.from_authorized_user_file(oauth_file, scopes=SHEETS_SCOPES)
+                if not credentials.refresh_token:
+                    raise ConfigError("Google OAuth file must include a refresh token")
+            else:
+                if staging and (payload or not credentials_file):
+                    raise ConfigError("Set a dedicated staging Google credentials file")
+                if bool(payload) == bool(credentials_file):
+                    raise ConfigError("Set one Google credentials source")
+                credentials = (Credentials.from_service_account_info(json.loads(payload), scopes=SHEETS_SCOPES)
+                               if payload else Credentials.from_service_account_file(credentials_file, scopes=SHEETS_SCOPES))
         except (OSError, ValueError, TypeError, GoogleAuthError):
             raise ConfigError("Cannot load Google credentials") from None
         reminder_ids = ids("REMINDER_CHAT_IDS")

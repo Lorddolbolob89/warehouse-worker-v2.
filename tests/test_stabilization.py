@@ -471,3 +471,23 @@ class TimeAndConfigTests(unittest.TestCase):
             self.assertTrue(cfg.staging)
             self.assertTrue(cfg.register_webhook)
             self.assertEqual(cfg.webhook_url, env["RENDER_EXTERNAL_URL"])
+
+    @patch("telegram_bot_final.STAGING_SPREADSHEET_HASH", sha256(STAGING_SPREADSHEET_ID.encode()).hexdigest())
+    def test_staging_oauth_takes_priority_over_service_account_file(self):
+        env = {
+            "BOT_TOKEN": "12345:mock", "GOOGLE_SPREADSHEET_ID": STAGING_SPREADSHEET_ID,
+            "ALLOWED_TELEGRAM_IDS": "100", "LEGACY_EMPLOYEES_JSON": '["Тестовый сотрудник"]',
+            "GOOGLE_APPLICATION_CREDENTIALS": "/etc/secrets/staging-service-account.json",
+            "GOOGLE_OAUTH_TOKEN_FILE": "/etc/secrets/staging-oauth-token.json",
+            "TELEGRAM_WEBHOOK_SECRET": SECRET,
+        }
+        with patch("telegram_bot_final.OAuthCredentials.from_authorized_user_file") as oauth:
+            with patch("telegram_bot_final.Credentials.from_service_account_file") as service:
+                config = Config.from_env(env, staging=True)
+                self.assertIs(config.credentials, oauth.return_value)
+                service.assert_not_called()
+            with self.assertRaisesRegex(ConfigError, "only in staging"):
+                Config.from_env(env)
+            oauth.return_value.refresh_token = None
+            with self.assertRaisesRegex(ConfigError, "refresh token"):
+                Config.from_env(env, staging=True)

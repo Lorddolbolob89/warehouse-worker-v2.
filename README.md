@@ -13,3 +13,14 @@ Telegram-бот для ручного учёта складских работ. 
 - Чтобы включить бота, добавьте через Environment только тестовые значения `BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `GOOGLE_SPREADSHEET_ID`, `ALLOWED_TELEGRAM_IDS` и при необходимости `ADMIN_IDS`. Загрузите выделенный ключ Google как Secret File и укажите его абсолютный путь в `GOOGLE_APPLICATION_CREDENTIALS`. `LEGACY_EMPLOYEES_JSON` содержит синтетические имена. Название тестового листа по умолчанию — `Лист1`.
 - Остановите локальный polling и установите `ENABLE_STAGING_BOT=1` и `REGISTER_WEBHOOK=1`. После сохранения переменных запустите тестовый деплой. Приложение сначала сверяет таблицу и подтверждает идентичность тестового бота через `getMe`. Публичный адрес берётся из `RENDER_EXTERNAL_URL`.
 - Успешный `/ready` означает, что приложение поднято. Проверьте `/start`, сохранение синтетической записи и `/myreport` с разрешённого тестового ID.
+
+### Google OAuth для тестов
+
+Если создание ключей сервисного аккаунта запрещено, создайте OAuth-клиент **Desktop app** в Google Auth Platform. Дайте отдельному тестовому аккаунту право редактора на тестовую таблицу. Из папки проекта выполните:
+
+```powershell
+.\setup_staging.bat
+.\.venv-staging\Scripts\python.exe authorize_staging_google.py "C:\путь\к\client_secret.json"
+```
+
+После согласия в браузере появится секретный файл `staging-oauth-token.json`. Для Render внесите его через **Environment → Secret Files** и задайте `GOOGLE_OAUTH_TOKEN_FILE=/etc/secrets/staging-oauth-token.json`. Для polling укажите путь к нему в локальной `.env.staging`. OAuth используется только в тестовых режимах. Если приложение External находится в Testing, Google обычно выдаёт refresh token на семь дней. [Документация Google](https://developers.google.com/identity/protocols/oauth2#expiration)
